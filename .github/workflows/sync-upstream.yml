@@ -1,0 +1,61 @@
+name: Sync upstream
+
+on:
+  schedule:
+    - cron: "0 * * * *"
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout fork (full history)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: true
+          # A PAT is required: the default GITHUB_TOKEN cannot push changes
+          # that touch .github/workflows, which this job does on every run.
+          token: ${{ secrets.SYNC_TOKEN }}
+
+      - name: Configure git identity
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Add and fetch upstream
+        run: |
+          git remote add upstream https://github.com/yetone/magpie.git 2>/dev/null || true
+          git fetch upstream --prune --tags --force
+
+      - name: Sync default branch (merge, keep this workflow file)
+        run: |
+          DEFAULT="${{ github.event.repository.default_branch }}"
+          git checkout "$DEFAULT"
+          git merge --no-edit "upstream/$DEFAULT" || {
+            echo "::error::Merge conflict on $DEFAULT, needs manual fix"
+            exit 1
+          }
+          git push origin "$DEFAULT"
+
+      - name: Sync other branches (force, so they match upstream exactly)
+        run: |
+          DEFAULT="${{ github.event.repository.default_branch }}"
+          for ref in $(git for-each-ref --format='%(refname:strip=3)' refs/remotes/upstream); do
+            if [ "$ref" = "HEAD" ] || [ "$ref" = "$DEFAULT" ]; then
+              continue
+            fi
+            echo "Syncing branch $ref"
+            git push --force origin "refs/remotes/upstream/$ref:refs/heads/$ref"
+          done
+
+      - name: Sync tags
+        run: |
+          git push --force origin --tags
