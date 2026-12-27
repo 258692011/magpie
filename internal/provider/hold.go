@@ -62,6 +62,7 @@ func stampOf(path string) rootStamp {
 func heldFreshLocked(look bool) {
 	if g := filememo.Gen(); g != held.fgen {
 		held.built, held.fgen = nil, g
+		heldSeq.Add(1)
 	}
 	if !look {
 		return
@@ -70,6 +71,7 @@ func heldFreshLocked(look bool) {
 		if st := stampOf(path); st != held.roots[i] {
 			held.roots[i] = st
 			held.built = nil
+			heldSeq.Add(1)
 			filememo.Look(path)
 		}
 	}
@@ -120,10 +122,12 @@ func Hold() (release func()) {
 		held.stampAt = time.Time{}
 	}
 	held.holds++
+	heldSeq.Add(1)
 	held.Unlock()
 	return sync.OnceFunc(func() {
 		held.Lock()
 		if held.holds--; held.holds == 0 {
+			heldSeq.Add(1)
 			// what is built stays for the next request within heldFor, as
 			// it stays for one that overlaps this one: one request after
 			// another, each built the catalog again from every provider's
@@ -152,6 +156,7 @@ func dropHeld() {
 	held.Lock()
 	held.gen++
 	held.built = nil
+	heldSeq.Add(1)
 	held.Unlock()
 }
 
@@ -553,6 +558,7 @@ func sweepStale() {
 	for k, h := range held.built {
 		if left := heldFor - time.Since(h.at); left <= 0 {
 			delete(held.built, k)
+			heldSeq.Add(1)
 		} else {
 			soon(left)
 		}
@@ -647,11 +653,67 @@ func heldFrom[T any](key string, entries []Entry, build func([]Entry) T) T {
 	return v
 }
 
+func init() {
+	// While a request holds the catalog (e.g. POST /api/settings right after
+	// settings.Save writes settings.json), reuse the held settings' ModelSameAs
+	// instead of re-reading an unsettled settings.json on every catalog lookup.
+	catalog.UserSame = func(bare string) (string, bool) {
+		if s := heldSettingsRef(); s != nil {
+			return settings.SameAsBareIn(s.ModelSameAs, bare)
+		}
+		return settings.SameAsBare(bare)
+	}
+}
+
 // heldSettings is the settings, read once while a request holds the
 // catalog: a look at the agents asks them for every model of every agent.
-// Only for reading — what it gives is shared by the request's look-ups.
-func heldSettings() settings.Settings { return heldOf("settings", settings.Shared) }
+// Only for reading — what it gives is shared by the request's look-ups,
+// and by everybody's outside one (settings.Ref).
+func heldSettings() *settings.Settings {
+	if s := heldSettingsRef(); s != nil {
+		return s
+	}
+	return settings.Ref()
+}
+
+// heldSettingsRef is the settings a request holds, as heldSettings gives
+// them, and nil outside one. They are read in place: a copy of their ~330
+// fields for each look was a sixth of the Providers page's CPU with 40
+// relays, a few thousand looks a poll. Read only.
+//
+// The one a request was last given is given again at once while nothing
+// it was taken under moved (heldSeq, filememo.Gen): a look went through
+// heldOf's lock, map and clock, ~18,000 times a Providers page poll with
+// 40 relays of 30 models (OwnModelID's and UserSame's for each model).
+func heldSettingsRef() *settings.Settings {
+	if c := heldRefLast.Load(); c != nil && c.seq == heldSeq.Load() && c.fgen == filememo.Gen() {
+		return c.s
+	}
+	seq, fgen := heldSeq.Load(), filememo.Gen()
+	if !holdingNow() {
+		return nil
+	}
+	s := heldOf("settings", settings.Ref)
+	if heldFor > 0 {
+		heldRefLast.Store(&heldRef{s, seq, fgen})
+	}
+	return s
+}
+
+// heldSeq moves on with each Hold, the last release and each drop of
+// what is held (a write, another process's, a value past heldFor): a
+// value taken while it stood still is the held one.
+var heldSeq atomic.Uint64
+
+// heldRef is the settings heldSettingsRef gave last and what it was
+// taken under.
+type heldRef struct {
+	s         *settings.Settings
+	seq, fgen uint64
+}
+
+var heldRefLast atomic.Pointer[heldRef]
 
 // HeldSettings is the settings as heldSettings reads them, for a look
 // outside the package made many times in one request.
-func HeldSettings() settings.Settings { return heldSettings() }
+func HeldSettings() *settings.Settings { return heldSettings() }
